@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -21,9 +23,10 @@ from microring import (
     save_records,
     soft_delete_records,
 )
-from microring.analysis import FitParams, detect_resonances, fit_spectrum, save_fit_outputs
+from microring.analysis import detect_resonances
+from microring.analysis.tmm_fit_fixed_t import FitParams, fit_spectrum, save_fit_outputs
 from microring.config import ALLOW_LOCAL_FILE_IMPORT
-from microring.data_store import experiment_dir, now_iso, relative_to_project, slug
+from microring.data_store import experiment_dir, now_iso, project_path, relative_to_project, slug
 from microring.plotting import plot_detection, plot_individual, plot_overlap, save_figure
 from microring.spectra import SpectraCollection, single_bus_ratio_audit
 
@@ -400,10 +403,17 @@ def spectrum_preview():
     downsample = st.number_input("Downsample factor", min_value=1, max_value=500, value=10, key="preview_downsample")
     plot_mode = st.radio("Plot mode", ["Overlap", "Individual"], horizontal=True)
 
-    coll = load_spectra(selected).downsample(int(downsample))
-    if baseline is not None:
-        base = load_spectrum(baseline).downsample(int(downsample))
-        coll = coll.single_bus_ratio_by(base)
+    try:
+        coll = load_spectra(selected).downsample(int(downsample))
+        if baseline is not None:
+            base = load_spectrum(baseline).downsample(int(downsample))
+            coll = coll.single_bus_ratio_by(base)
+    except FileNotFoundError as e:
+        st.error(f"Raw data file not found: {e}\n\n"
+                 "One or more selected records point to missing raw CSV files. "
+                 "Go to **Database Management → Insert Spectrum** to import your data, "
+                 "or use **Browse / Edit Records** to delete stale records.")
+        return
 
     fig = plot_overlap(coll, "Spectrum Preview") if plot_mode == "Overlap" else plot_individual(coll, "Spectrum Preview")
     st.pyplot(fig, clear_figure=True)
@@ -435,30 +445,78 @@ def through_tmm_fitting():
     downsample = c1.number_input("Downsample", min_value=1, max_value=500, value=10)
     prominence = c2.number_input("Prominence dB", min_value=0.1, value=8.0, step=0.5)
     distance = c3.number_input("Distance pts", min_value=1, value=3000)
-    fit_half_window = c4.number_input("Fit half-window pts", min_value=10, value=500)
+    fit_half_window = c4.number_input("Fit half-window pts", min_value=10, value=2000)
     c5, c6, c7 = st.columns(3)
     radius_um = c5.number_input("Radius um", min_value=1.0, value=26.0, step=1.0)
     ng = c6.number_input("ng for Q", min_value=1.0, value=4.05, step=0.01)
     fsr_guess = c7.number_input("FSR fallback nm", min_value=0.01, value=2.5, step=0.1)
 
-    spec = load_spectrum(target).downsample(int(downsample))
-    base = load_spectrum(baseline).downsample(int(downsample))
+    use_fixed_t = st.checkbox("Use fixed t from simulation", value=False)
+    t_fixed_value: float | None = None
+    t_power_input: float | None = None
+    if use_fixed_t:
+        t_power_input = st.number_input(
+            "Self-coupling power t² (|S21|² from simulation, single value — not mean/median)",
+            min_value=0.01,
+            max_value=0.9999,
+            value=0.95,
+            step=0.001,
+            format="%.6f",
+            help="Power self-coupling coefficient |S21|² obtained from simulation (e.g. FDTD / EME). "
+                 "This is the POWER value t², not the field amplitude t. "
+                 "It will be automatically converted to field amplitude t = √(t²) for the TMM model. "
+                 "Held constant during fitting so that the round-trip loss 'a' is estimated more accurately.",
+        )
+        t_fixed_value = float(np.sqrt(t_power_input))
+        st.caption(
+            f"Input: t² = {t_power_input:.6f} (power)  →  t = {t_fixed_value:.6f} (field amplitude, used in fit). "
+            "t² + κ² = 1 for a lossless coupler. "
+            "This value is fixed across all fitted resonances — it is a single number, not a mean or median of a distribution."
+        )
+
+    try:
+        spec = load_spectrum(target).downsample(int(downsample))
+        base = load_spectrum(baseline).downsample(int(downsample))
+    except FileNotFoundError as e:
+        st.error(f"Raw data file not found: {e}\n\n"
+                 "This record's raw CSV file is missing. "
+                 "Go to **Database Management → Insert Spectrum** to import your own data, "
+                 "or use **Browse / Edit Records** to delete stale records pointing to missing files.")
+        return
     ratio_spectrum = SpectraCollection({"target": spec}).single_bus_ratio_by(base)["target"]
     candidates = detect_resonances(ratio_spectrum, prominence_db=float(prominence), distance_pts=int(distance), mode="dips")
     st.subheader("Peak Detection")
     st.pyplot(plot_detection(ratio_spectrum, candidates), clear_figure=True)
-    edited_candidates = st.data_editor(candidates, width="stretch")
+    edited_candidates = st.data_editor(
+        candidates, width="stretch",
+        column_config={
+            "keep": st.column_config.CheckboxColumn("Keep", pinned=True),
+        },
+    )
     st.caption(f"{int(edited_candidates['keep'].astype(bool).sum()) if not edited_candidates.empty else 0} kept / {len(edited_candidates)} detected")
 
     if st.button("Fit kept peaks", type="primary"):
         exp_id = target["experiment_id"]
-        run_id = f"fit_{now_iso().replace(':', '-')}"
+        # Determine device-type prefix
+        target_str = " ".join(str(v) for v in target.values if isinstance(v, str))
+        if "vernier" in target_str.lower():
+            prefix = "v"
+        elif "single_ring" in target_str.lower():
+            prefix = "s"
+        else:
+            prefix = ""
+        # Build run name: {device}-{prefix}{port}-{date}-{time}
+        raw_csv_path = project_path(target["raw_file_path"])
+        file_ctime = raw_csv_path.stat().st_birthtime  # macOS creation time
+        file_dt = datetime.fromtimestamp(file_ctime)
+        run_id = f"{target['device']}-{prefix}{target['port']}-{file_dt:%y-%m-%d}-{file_dt:%H-%M}"
         out_dir = experiment_dir(exp_id) / "fits" / run_id
         params = FitParams(
             radius_um=float(radius_um),
             ng=float(ng),
             fsr_guess_nm=float(fsr_guess),
             fit_half_window_pts=int(fit_half_window),
+            t_fixed=t_fixed_value,
         )
         audit = single_bus_ratio_audit(spec, base, ratio_spectrum)
         audit.update({
@@ -470,18 +528,55 @@ def through_tmm_fitting():
             "peak_prominence_db": float(prominence),
             "peak_distance_pts": int(distance),
             "downsample_factor": int(downsample),
+            "t_fixed_power": t_power_input if t_power_input is not None else "none (free fit)",
+            "t_fixed_field": t_fixed_value if t_fixed_value is not None else "none (free fit)",
         })
         results = fit_spectrum(ratio_spectrum, edited_candidates, params)
-        save_fit_outputs(
-            spectrum=ratio_spectrum,
-            candidates=edited_candidates,
-            results=results,
-            output_dir=out_dir,
-            baseline_record_id=baseline["record_id"],
-            math_audit=audit,
+        st.session_state["fit_results"] = results
+        st.session_state["fit_audit"] = audit
+        st.session_state["fit_out_dir"] = out_dir
+        st.session_state["fit_baseline_id"] = baseline["record_id"]
+        st.session_state["fit_ratio_spectrum"] = ratio_spectrum
+        st.session_state["fit_candidates"] = edited_candidates
+
+    # ── Step 2: review fits & generate outputs ──
+    if "fit_results" in st.session_state:
+        results = st.session_state["fit_results"]
+        st.subheader("Fit Results — Review & Exclude")
+        ok_mask = results["fit_status"] == "ok"
+        n_ok = int(ok_mask.sum())
+        st.caption(f"{n_ok} fits succeeded / {len(results)} total  |  "
+                   f"Uncheck 'keep' to exclude bad fits before generating outputs.")
+        edited_results = st.data_editor(
+            results,
+            width="stretch",
+            key="fit_results_editor",
+            column_order=["keep", "lambda0_nm", "a", "t", "t_power", "Qi", "Ql",
+                          "loss_db_cm", "linewidth_nm", "FSR_nm", "RSS",
+                          "fit_status", "Qc_single", "Qe_total", "Ql_from_sum_rule",
+                          "kappa_sq", "finesse", "ng_from_fsr",
+                          "sample_index", "fit_left_index", "fit_right_index",
+                          "candidate_wavelength_nm", "B0", "B1", "n_eff_est", "notes"],
+            column_config={
+                "keep": st.column_config.CheckboxColumn("Keep", pinned=True,
+                    help="Uncheck to exclude from final output"),
+            },
         )
-        st.success(f"Saved fit outputs to {relative_to_project(out_dir)}")
-        st.dataframe(results, width="stretch")
+        n_kept = int(edited_results["keep"].astype(bool).sum()) if not edited_results.empty else 0
+        st.caption(f"{n_kept} kept for final output")
+
+        if st.button("Generate Result", type="primary"):
+            kept_results = edited_results[edited_results["keep"].astype(bool)]
+            save_fit_outputs(
+                spectrum=st.session_state["fit_ratio_spectrum"],
+                candidates=st.session_state["fit_candidates"],
+                results=kept_results,
+                output_dir=st.session_state["fit_out_dir"],
+                baseline_record_id=st.session_state["fit_baseline_id"],
+                math_audit=st.session_state["fit_audit"],
+            )
+            st.success(f"Saved fit outputs to {relative_to_project(st.session_state['fit_out_dir'])}")
+            st.dataframe(kept_results, width="stretch")
 
 
 def main():
